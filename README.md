@@ -67,7 +67,7 @@ Open the dashboard in your browser using the local address displayed by the serv
 
 The system uses distributed nodes to manage smart home devices. XML-RPC enables remote communication, while multithreading supports concurrent operations. The dashboard provides an interface for monitoring and controlling devices.
 
-## Group Members
+## Group Member
 
 1. Mahnoor Hassan
 
