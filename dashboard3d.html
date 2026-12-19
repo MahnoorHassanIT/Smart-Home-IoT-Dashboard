@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Home 3D Dashboard</title>
+<style>
+  :root { --bg1:#0b1220; --bg2:#16233a; --panel:rgba(15,25,43,.82); --line:#2a3d5c; --ink:#e8eef7; --muted:#8fa3bf; --amber:#ffb347; --cyan:#4fd1c5; --red:#ff6b5e; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; background: radial-gradient(ellipse at 40% 30%, var(--bg2), var(--bg1)); color:var(--ink); font-family:"Segoe UI",system-ui,sans-serif; }
+  #stage { position:absolute; inset:0; }
+  #stage canvas { display:block; cursor:grab; }
+  #stage canvas.dragging { cursor:grabbing; }
+  header { position:absolute; left:24px; top:18px; pointer-events:none; }
+  header h1 { margin:0; font-size:1.5rem; font-weight:600; }
+  header p { margin:2px 0 0; color:var(--muted); font-size:.9rem; }
+  #hint { position:absolute; left:24px; bottom:18px; color:var(--muted); font-size:.85rem; }
+  aside { position:absolute; right:16px; top:16px; bottom:16px; width:310px; overflow-y:auto; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; backdrop-filter: blur(8px); }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:14px; }
+  .stat { background:rgba(255,255,255,.05); border-radius:10px; padding:8px 10px; }
+  .stat span { display:block; font-size:.75rem; color:var(--muted); }
+  .stat b { font-size:1.35rem; font-weight:600; }
+  aside h2 { font-size:1rem; margin:14px 0 6px; color:var(--amber); }
+  .room { border-top:1px solid var(--line); padding:8px 0; }
+  .room h3 { margin:0 0 6px; font-size:.95rem; }
+  .line { display:flex; justify-content:space-between; align-items:center; font-size:.88rem; padding:3px 0; }
+  .line .v { color:var(--cyan); }
+  .line .v.alert { color:var(--red); }
+  button { font:inherit; font-size:.8rem; padding:3px 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--ink); cursor:pointer; }
+  button.on { background:var(--amber); border-color:var(--amber); color:#1b1300; font-weight:600; }
+  button:focus-visible { outline:2px solid var(--cyan); outline-offset:2px; }
+  #alloff { width:100%; margin:0 0 12px; padding:8px; border-radius:10px; border-color:var(--amber); color:var(--amber); }
+  #alloff:hover { background:rgba(255,179,71,.12); }
+  header #themes { pointer-events:auto; display:flex; gap:8px; margin-top:12px; }
+  .sw { width:26px; height:26px; padding:0; border-radius:50%; border:2px solid transparent; transition:transform .15s; }
+  .sw.active { border-color:#fff; transform:scale(1.15); }
+  #tip { position:fixed; display:none; pointer-events:none; padding:5px 11px; border-radius:8px; background:var(--panel); border:1px solid var(--line); font-size:.8rem; z-index:5; }
+  .gauge { text-align:center; padding:2px 0 6px; }
+  .gauge small { display:block; color:var(--muted); font-size:.75rem; margin-top:-4px; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { font-size:.82rem; padding:5px 0; border-top:1px solid var(--line); color:var(--muted); }
+  li time { color:var(--ink); margin-right:8px; }
+  #mode { font-size:.78rem; color:var(--muted); margin-bottom:10px; }
+  @media (max-width:760px){ aside{ top:auto; height:46%; width:auto; left:12px; right:12px; bottom:12px; } #hint{ display:none; } }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<header><h1>Smart Home 3D</h1><p>Rooms are separate nodes. Click a light, fan or AC to switch it.</p><div id="themes" aria-label="Colour theme"></div></header>
+<div id="tip"></div>
+<div id="hint">Drag to rotate · Scroll to zoom</div>
+<aside>
+  <div id="mode">Connecting…</div>
+  <button id="alloff">Turn everything off</button>
+  <div class="stats">
+    <div class="stat"><span>Devices</span><b id="s-total">0</b></div>
+    <div class="stat"><span>Switched on</span><b id="s-on">0</b></div>
+    <div class="stat"><span>Avg. temperature</span><b id="s-temp">–</b></div>
+    <div class="stat"><span>Nodes</span><b id="s-nodes">0</b></div>
+  </div>
+  <div id="rooms"></div>
+  <h2>Activity log</h2>
+  <ul id="logs"></ul>
+</aside>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+/* API CONTRACT (same as before):
+   GET /api/state -> {devices:[{id,name,type,node,status}], sensors:[{id,name,type,node,value,unit}], logs:[{time,message}]}
+   POST /api/toggle/<id> -> {id,status}
+   No backend running? The page falls back to mock data automatically. */
+const API_BASE = "", REFRESH_MS = 3000;
+let mockMode = false;
+let mock = {
+  devices:[
+    {id:1,name:"Bedroom Light",type:"light",node:"Bedroom",status:"ON"},
+    {id:2,name:"Bedroom Fan",type:"fan",node:"Bedroom",status:"OFF"},
+    {id:3,name:"Kitchen Light",type:"light",node:"Kitchen",status:"OFF"},
+    {id:4,name:"Kitchen AC",type:"ac",node:"Kitchen",status:"OFF"},
+    {id:5,name:"Living Room Light",type:"light",node:"Living Room",status:"OFF"},
+    {id:6,name:"Living Room Fan",type:"fan",node:"Living Room",status:"ON"}],
+  sensors:[
+    {id:101,name:"Temperature",type:"temp",node:"Bedroom",value:28,unit:"°C"},
+    {id:102,name:"Humidity",type:"humidity",node:"Kitchen",value:55,unit:"%"},
+    {id:103,name:"Door",type:"door",node:"Living Room",value:"Closed",unit:""},
+    {id:104,name:"Motion",type:"motion",node:"Living Room",value:"None",unit:""}],
+  logs:[]};
+const now = () => new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
+function mockTick(){
+  mock.sensors.forEach(s=>{
+    if(s.type==="temp") s.value=Math.round((s.value+(Math.random()-.5)*1.5)*10)/10;
+    if(s.type==="humidity") s.value=Math.min(80,Math.max(30,Math.round(s.value+(Math.random()-.5)*4)));
+    if(s.type==="door"&&Math.random()<.1) s.value=s.value==="Closed"?"Open":"Closed";
+    if(s.type==="motion") s.value=Math.random()<.25?"Detected":"None";
+  });
+}
+async function getState(){
+  if(!mockMode){ try{ const r=await fetch(API_BASE+"/api/state"); if(!r.ok) throw 0; return await r.json(); }catch(e){ mockMode=true; } }
+  mockTick(); return mock;
+}
+async function toggle(id){
+  if(!mockMode){ try{ const r=await fetch(API_BASE+"/api/toggle/"+id,{method:"POST"}); if(!r.ok) throw 0; return refresh(); }catch(e){ mockMode=true; } }
+  const d=mock.devices.find(x=>x.id===id); d.status=d.status==="ON"?"OFF":"ON";
+  mock.logs.unshift({time:now(),message:d.name+" turned "+d.status}); mock.logs=mock.logs.slice(0,40); refresh();
+}
+
+/* ---------- 3D scene ---------- */
+const stage=document.getElementById("stage");
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(45,1,.1,100);
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+stage.appendChild(renderer.domElement);
+scene.add(new THREE.AmbientLight(0x8ea6c8,.55));
+const sun=new THREE.DirectionalLight(0xffffff,.6); sun.position.set(6,10,8); scene.add(sun);
+scene.fog=new THREE.FogExp2(0x0b1220,.018);
+let grid; function makeGrid(a,b){ if(grid) scene.remove(grid); grid=new THREE.GridHelper(44,44,a,b); grid.position.y=-.27; scene.add(grid); }
+const sp=[]; for(let i=0;i<500;i++){ const r=30+Math.random()*30, a=Math.random()*6.283, b=Math.acos(Math.random()*.9+.1); sp.push(r*Math.sin(b)*Math.cos(a), r*Math.cos(b), r*Math.sin(b)*Math.sin(a)); }
+const sg=new THREE.BufferGeometry(); sg.setAttribute("position",new THREE.Float32BufferAttribute(sp,3));
+const stars=new THREE.Points(sg,new THREE.PointsMaterial({size:.25,color:0x9fc4ff,fog:false})); scene.add(stars);
+
+let theta=-.55, phi=.95, radius=34, goalR=17, idle=0;
+function placeCamera(){
+  camera.position.set(radius*Math.sin(phi)*Math.sin(theta), radius*Math.cos(phi), radius*Math.sin(phi)*Math.cos(theta));
+  camera.lookAt(0,.6,0);
+}
+function resize(){
+  const w=stage.clientWidth,h=stage.clientHeight; renderer.setSize(w,h);
+  camera.aspect=w/h;
+  /* on narrow screens the house sits further back so it stays in view */
+  goalR=w<760?20:17; placeCamera();
+  if(w<760) camera.setViewOffset(w,h,0,h*.23,w,h); else camera.clearViewOffset();
+  camera.updateProjectionMatrix();
+}
+addEventListener("resize",resize);
+
+const mat=(c,o={})=>new THREE.MeshStandardMaterial(Object.assign({color:c,roughness:.7,metalness:.1},o));
+function label(text){
+  const c=document.createElement("canvas"); c.width=256; c.height=64;
+  const g=c.getContext("2d"); g.fillStyle="#e8eef7"; g.font="600 34px Segoe UI, sans-serif"; g.textAlign="center"; g.fillText(text,128,44);
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c),transparent:true}));
+  s.scale.set(3,.75,1); return s;
+}
+
+function glowTex(){ const c=document.createElement("canvas"); c.width=c.height=128; const g=c.getContext("2d"); const gr=g.createRadialGradient(64,64,0,64,64,64); gr.addColorStop(0,"rgba(255,200,110,1)"); gr.addColorStop(1,"rgba(255,200,110,0)"); g.fillStyle=gr; g.fillRect(0,0,128,128); return new THREE.CanvasTexture(c); }
+const GLOW=glowTex();
+let lastState=null;
+const THEMES={
+  aurora:{label:"Aurora",css:{bg1:"#080b24",bg2:"#2a1b6e",panel:"rgba(18,14,50,.80)",line:"#5a48b8",ink:"#f1ecff",muted:"#b0a8e0",amber:"#ffd166",cyan:"#22e6ff"},
+    floor:0x2e2780,wall:0x4a3bb8,edge:0xc77dff,fan:0x22e6ff,ac:0xc77dff,acEm:0x8f3fe0,grid:[0x6a4de0,0x2a2275],star:0xd2c6ff,fog:0x080b24},
+  sunset:{label:"Sunset",css:{bg1:"#1a0826",bg2:"#62205a",panel:"rgba(40,10,42,.80)",line:"#a24a80",ink:"#fff1ea",muted:"#e8b0c0",amber:"#ffb86b",cyan:"#ff5d8f"},
+    floor:0x61235a,wall:0x93407a,edge:0xff8a5c,fan:0xff5d8f,ac:0xffb86b,acEm:0xd9772a,grid:[0xb04a80,0x4a1a45],star:0xffd9c2,fog:0x1a0826},
+  mint:{label:"Mint",css:{bg1:"#03161c",bg2:"#0b5058",panel:"rgba(4,34,40,.80)",line:"#23868c",ink:"#e9fffb",muted:"#98d6cf",amber:"#ffe07a",cyan:"#2ef2b5"},
+    floor:0x0f525a,wall:0x1b8088,edge:0x2ef2b5,fan:0xffe07a,ac:0x2ef2b5,acEm:0x1fb98a,grid:[0x1f9a98,0x0a3a40],star:0xb6fff0,fog:0x03161c}
+};
+let T=THEMES.mint;
+function colorRoom(r){ r.floor.material.color.setHex(T.floor); r.back.material.color.setHex(T.wall); r.side.material.color.setHex(T.wall); r.edge.material.color.setHex(T.edge); }
+function applyTheme(name){
+  T=THEMES[name];
+  for(const k in T.css) document.documentElement.style.setProperty("--"+k,T.css[k]);
+  scene.fog.color.setHex(T.fog); makeGrid(T.grid[0],T.grid[1]); stars.material.color.setHex(T.star);
+  for(const n in rooms) colorRoom(rooms[n]);
+  for(const id in devs){ const o=devs[id]; if(o.blades) o.blades.traverse(m=>{ if(m.isMesh) m.material.color.setHex(T.fan); }); if(o.strip){ o.strip.material.color.set(o.on?T.ac:0x445566); o.strip.material.emissive.set(o.on?T.acEm:0x000000); } }
+  document.querySelectorAll(".sw").forEach(b=>b.classList.toggle("active",b.dataset.t===name));
+}
+function bx(p,w,h,d,c,x,y,z,o){ const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat(c,o)); m.position.set(x,y,z); p.add(m); return m; }
+function cy(p,rt,rb,h,c,x,y,z,o){ const m=new THREE.Mesh(new THREE.CylinderGeometry(rt,rb,h,20),mat(c,o)); m.position.set(x,y,z); p.add(m); return m; }
+/* furniture is decoration only: it is not in the click list, so it never blocks a device */
+function furnish(g,node){
+  const n=node.toLowerCase();
+  if(n.includes("kitchen")){
+    bx(g,4.2,.9,.7,0xb9c4cf,0,.45,-1.9); bx(g,4.2,.06,.76,0x2b3440,0,.93,-1.9);      /* counter + worktop */
+    bx(g,.8,.04,.55,0x151a20,-.6,.97,-1.9); cy(g,.13,.13,.03,0x4a525e,-.85,1,-1.9); cy(g,.13,.13,.03,0x4a525e,-.35,1,-1.9);  /* stove */
+    bx(g,.7,.03,.45,0x8fa3b5,.9,.97,-1.9); cy(g,.03,.03,.3,0xd5dde6,.9,1.12,-2.1);   /* sink + tap */
+    bx(g,.75,1.9,.7,0xe3e9ef,-1.85,.95,.9); bx(g,.04,.5,.04,0x7d8a98,-1.45,1.2,.9);  /* fridge */
+    cy(g,.65,.65,.06,0xc89b6d,1.2,.75,1.3); cy(g,.06,.06,.75,0x7a5a3a,1.2,.37,1.3);  /* dining table */
+    cy(g,.2,.2,.45,0x4a5a6a,.5,.22,1.3); cy(g,.2,.2,.45,0x4a5a6a,1.9,.22,1.3);       /* stools */
+  } else if(n.includes("bed")){
+    bx(g,2.6,.02,1.8,0x2c4a6a,0,.01,.9);                                              /* rug */
+    bx(g,1.8,.3,2.1,0x8a6a4a,0,.15,-1.2); bx(g,1.7,.25,1.9,0xf2f4f7,0,.42,-1.2);    /* bed frame + mattress */
+    bx(g,1.9,.95,.1,0x6b4f35,0,.55,-2.22);                                            /* headboard */
+    bx(g,.7,.12,.4,0xffffff,-.45,.62,-1.95); bx(g,.7,.12,.4,0xffffff,.45,.62,-1.95); /* pillows */
+    bx(g,1.72,.08,1.1,0x4a78b5,0,.56,-.75);                                           /* blanket */
+    bx(g,.5,.5,.45,0x8a6a4a,-1.8,.25,-1.95);                                          /* bedside table */
+    bx(g,.9,2.0,.55,0x7a5c40,1.7,1,-1.95); bx(g,.03,1.7,.02,0x3a2a1c,1.7,1,-1.66);   /* wardrobe */
+  } else if(n.includes("living")){
+    bx(g,3,.02,2,0x24455a,0,.01,.5);                                                  /* rug */
+    bx(g,2.2,.45,.9,0x5b6f8a,0,.25,1.5); bx(g,2.2,.6,.2,0x4c5f78,0,.75,1.95);       /* sofa seat + back */
+    bx(g,.2,.65,.9,0x4c5f78,-1.1,.4,1.5); bx(g,.2,.65,.9,0x4c5f78,1.1,.4,1.5);      /* sofa arms */
+    bx(g,1,.3,.6,0x8a6a4a,0,.15,.4);                                                  /* coffee table */
+    bx(g,2,.4,.45,0x6b4f35,0,.2,-2.0);                                                /* TV unit */
+    bx(g,1.6,.9,.08,0x0b0f14,0,1.1,-2.2,{emissive:0x113a55});                         /* TV screen */
+    cy(g,.22,.17,.35,0xb5683f,-1.9,.17,1.6); const leaf=new THREE.Mesh(new THREE.SphereGeometry(.4,16,12),mat(0x3f9a5a)); leaf.position.set(-1.9,.7,1.6); g.add(leaf);  /* plant */
+  }
+}
+const rooms={}, devs={};   // rooms[node] = {x, slots}, devs[id] = {group, type, ...}
+const SLOTS=[[-1.1,-.4],[1.1,-.4],[-1.1,1.1],[1.1,1.1]];
+const hit=[];              // meshes that can be clicked
+
+function ensureRoom(node){
+  if(rooms[node]) return rooms[node];
+  const i=Object.keys(rooms).length, x=(i-1)*5;
+  const g=new THREE.Group(); g.position.x=x;
+  const floor=new THREE.Mesh(new THREE.BoxGeometry(4.6,.25,4.6),mat(0x23344f)); floor.position.y=-.125; g.add(floor);
+  const edge=new THREE.LineSegments(new THREE.EdgesGeometry(floor.geometry),new THREE.LineBasicMaterial({color:0x4fd1c5})); edge.position.y=-.125; g.add(edge);
+  const back=new THREE.Mesh(new THREE.BoxGeometry(4.6,2.2,.15),mat(0x2f4468,{transparent:true,opacity:.75})); back.position.set(0,1.1,-2.3); g.add(back);
+  const side=new THREE.Mesh(new THREE.BoxGeometry(.15,2.2,4.6),mat(0x2f4468,{transparent:true,opacity:.45})); side.position.set(-2.3,1.1,0); g.add(side);
+  const t=label(node); t.position.set(0,2.7,-2.3); g.add(t);
+  scene.add(g);
+  furnish(g,node); const r={x,g,slots:0,floor,back,side,edge}; colorRoom(r); return rooms[node]=r;
+}
+
+function addDevice(d){
+  const r=ensureRoom(d.node), [sx,sz]=SLOTS[r.slots++%SLOTS.length];
+  const g=new THREE.Group(); g.userData.id=d.id; const o={group:g,type:d.type,name:d.name,on:false,level:0};
+  if(d.type==="fan"){
+    g.position.set(sx,0,sz);
+    const pole=new THREE.Mesh(new THREE.CylinderGeometry(.06,.1,1.3,12),mat(0x9fb3cc)); pole.position.y=.65; g.add(pole);
+    const head=new THREE.Group(); head.position.y=1.4;
+    const hub=new THREE.Mesh(new THREE.CylinderGeometry(.14,.14,.2,16),mat(0xc9d6e8)); hub.rotation.x=Math.PI/2; head.add(hub);
+    const blades=new THREE.Group();
+    for(let k=0;k<3;k++){ const b=new THREE.Mesh(new THREE.BoxGeometry(.18,.7,.04),mat(T.fan)); b.position.y=.38; const p=new THREE.Group(); p.rotation.z=k*2.094; p.add(b); blades.add(p); }
+    blades.position.z=.14; head.add(blades); g.add(head); o.blades=blades;
+  } else if(d.type==="ac"){
+    g.position.set(sx,1.55,-2.12);
+    const body=new THREE.Mesh(new THREE.BoxGeometry(1.5,.5,.4),mat(0xe4ecf7)); g.add(body);
+    o.strip=new THREE.Mesh(new THREE.BoxGeometry(1.2,.07,.05),mat(0x445566,{emissive:0x000000})); o.strip.position.set(0,-.12,.2); g.add(o.strip);
+  } else { /* light */
+    g.position.set(sx,0,sz);
+    const pole=new THREE.Mesh(new THREE.CylinderGeometry(.05,.08,1.1,12),mat(0x9fb3cc)); pole.position.y=.55; g.add(pole);
+    o.bulb=new THREE.Mesh(new THREE.SphereGeometry(.3,24,16),mat(0x556070,{emissive:0x000000})); o.bulb.position.y=1.35; g.add(o.bulb);
+    o.lamp=new THREE.PointLight(0xffc15a,0,6); o.lamp.position.y=1.5; g.add(o.lamp);
+    o.halo=new THREE.Sprite(new THREE.SpriteMaterial({map:GLOW,transparent:true,blending:THREE.AdditiveBlending,depthWrite:false,opacity:0})); o.halo.position.y=1.35; o.halo.scale.set(2.2,2.2,1); g.add(o.halo);
+    o.pool=new THREE.Mesh(new THREE.CircleGeometry(1.7,40),new THREE.MeshBasicMaterial({map:GLOW,transparent:true,blending:THREE.AdditiveBlending,depthWrite:false,opacity:0})); o.pool.rotation.x=-Math.PI/2; o.pool.position.y=.02; o.pool.raycast=()=>{}; g.add(o.pool);
+  }
+  g.traverse(m=>{ if(m.isMesh) hit.push(m); });
+  r.g.add(g); devs[d.id]=o;
+}
+
+function updateDevice(d){
+  const o=devs[d.id]; if(!o) return; o.on=d.status==="ON";
+  if(o.strip){ o.strip.material.color.set(o.on?T.ac:0x445566); o.strip.material.emissive.set(o.on?T.acEm:0x000000); }
+}
+
+let last=0;
+function animate(t){
+  requestAnimationFrame(animate);
+  const dt=Math.min((t-last)/1000,.1); last=t;
+  idle+=dt; radius+=(goalR-radius)*Math.min(dt*2.5,1); if(!down&&idle>4) theta+=dt*.07; placeCamera(); stars.rotation.y+=dt*.01;
+  for(const id in devs){
+    const o=devs[id], target=o.on?1:0; o.level+=(target-o.level)*Math.min(dt*6,1);
+    o.group.scale.setScalar(o.group.scale.x+(((+id===hoverId)?1.14:1)-o.group.scale.x)*Math.min(dt*10,1));
+    if(o.blades) o.blades.rotation.z+=dt*o.level*12;
+    if(o.bulb){ o.bulb.material.emissive.setRGB(1*o.level,.7*o.level,.25*o.level); o.bulb.material.color.setRGB(.33+.67*o.level,.38+.45*o.level,.44); o.lamp.intensity=1.4*o.level; o.halo.material.opacity=.9*o.level; o.pool.material.opacity=.55*o.level; }
+  }
+  renderer.render(scene,camera);
+}
+
+/* orbit with mouse/touch, click to toggle */
+const ray=new THREE.Raycaster(), ptr=new THREE.Vector2();
+let down=null;
+const cv=renderer.domElement;
+cv.addEventListener("pointerdown",e=>{ down={x:e.clientX,y:e.clientY,moved:0}; cv.setPointerCapture(e.pointerId); cv.classList.add("dragging"); });
+let hoverId=null; const tip=document.getElementById("tip");
+function hoverAt(e){
+  const b=cv.getBoundingClientRect(); ptr.set(((e.clientX-b.left)/b.width)*2-1,-((e.clientY-b.top)/b.height)*2+1);
+  ray.setFromCamera(ptr,camera); const h=ray.intersectObjects(hit,false)[0]; hoverId=null;
+  if(h){ let n=h.object; while(n&&n.userData.id===undefined) n=n.parent; if(n) hoverId=n.userData.id; }
+  cv.style.cursor=hoverId===null?"":"pointer";
+  if(hoverId===null){ tip.style.display="none"; return; }
+  const o=devs[hoverId]; tip.textContent=o.name+" · "+(o.on?"On":"Off")+" (click to switch)";
+  tip.style.left=(e.clientX+14)+"px"; tip.style.top=(e.clientY+14)+"px"; tip.style.display="block";
+}
+cv.addEventListener("pointerleave",()=>{ hoverId=null; tip.style.display="none"; });
+cv.addEventListener("pointermove",e=>{
+  if(!down){ hoverAt(e); return; }
+  const dx=e.clientX-down.x, dy=e.clientY-down.y; down.moved+=Math.abs(dx)+Math.abs(dy);
+  theta-=dx*.006; phi=Math.min(1.5,Math.max(.35,phi-dy*.005)); down.x=e.clientX; down.y=e.clientY; idle=0;
+});
+cv.addEventListener("pointerup",e=>{
+  cv.classList.remove("dragging");
+  if(down&&down.moved<6){
+    const b=cv.getBoundingClientRect();
+    ptr.set(((e.clientX-b.left)/b.width)*2-1,-((e.clientY-b.top)/b.height)*2+1);
+    ray.setFromCamera(ptr,camera);
+    const h=ray.intersectObjects(hit,false)[0];
+    if(h){ let n=h.object; while(n&&n.userData.id===undefined) n=n.parent; if(n) toggle(n.userData.id); }
+  }
+  down=null;
+});
+cv.addEventListener("wheel",e=>{ e.preventDefault(); goalR=Math.min(34,Math.max(9,goalR+e.deltaY*.01)); idle=0; },{passive:false});
+
+/* ---------- side panel ---------- */
+const el=(tag,cls,txt)=>{ const n=document.createElement(tag); if(cls) n.className=cls; if(txt!==undefined) n.textContent=txt; return n; };
+
+function gauge(s){
+  const NS="http://www.w3.org/2000/svg", v=+s.value, t=Math.min(1,Math.max(0,(v-15)/25));
+  const a=Math.PI+t*Math.PI, x=60+48*Math.cos(a), y=60+48*Math.sin(a), col="hsl("+Math.round(190*(1-t))+",90%,60%)";
+  const w=el("div","gauge"), svg=document.createElementNS(NS,"svg");
+  svg.setAttribute("viewBox","0 0 120 68"); svg.setAttribute("width","150");
+  const arc=(d,c)=>{ const p=document.createElementNS(NS,"path"); p.setAttribute("d",d); p.setAttribute("fill","none"); p.setAttribute("stroke",c); p.setAttribute("stroke-width","9"); p.setAttribute("stroke-linecap","round"); svg.append(p); };
+  arc("M12 60 A48 48 0 0 1 108 60","rgba(255,255,255,.12)");
+  if(t>0) arc("M12 60 A48 48 0 0 1 "+x.toFixed(1)+" "+y.toFixed(1),col);
+  const tx=document.createElementNS(NS,"text"); tx.setAttribute("x","60"); tx.setAttribute("y","58"); tx.setAttribute("text-anchor","middle"); tx.setAttribute("font-size","20"); tx.setAttribute("font-weight","600"); tx.setAttribute("fill",col); tx.textContent=v.toFixed(1)+"°C"; svg.append(tx);
+  w.append(svg, el("small","","Temperature")); return w;
+}
+
+function render(st){
+  lastState=st;
+  const {devices,sensors,logs}=st;
+  devices.forEach(d=>{ if(!devs[d.id]) addDevice(d); updateDevice(d); });
+  const nodes=[...new Set([...devices,...sensors].map(x=>x.node))];
+  document.getElementById("mode").textContent=mockMode?"Mode: mock data (backend not found)":"Mode: live (connected to server)";
+  document.getElementById("s-total").textContent=devices.length;
+  document.getElementById("s-on").textContent=devices.filter(d=>d.status==="ON").length;
+  document.getElementById("s-nodes").textContent=nodes.length;
+  const ts=sensors.filter(s=>s.type==="temp").map(s=>+s.value);
+  document.getElementById("s-temp").textContent=ts.length?(ts.reduce((a,b)=>a+b,0)/ts.length).toFixed(1)+"°C":"–";
+
+  const box=document.getElementById("rooms"); box.replaceChildren();
+  nodes.forEach(n=>{
+    const r=el("div","room"); r.append(el("h3","",n));
+    devices.filter(d=>d.node===n).forEach(d=>{
+      const l=el("div","line"); l.append(el("span","",d.name));
+      const b=el("button",d.status==="ON"?"on":"",d.status==="ON"?"On":"Off"); b.addEventListener("click",()=>toggle(d.id)); l.append(b); r.append(l);
+    });
+    sensors.filter(s=>s.node===n).forEach(s=>{
+      if(s.type==="temp"){ r.append(gauge(s)); return; }
+      const l=el("div","line"); l.append(el("span","",s.name));
+      l.append(el("span","v"+(s.type==="temp"&&+s.value>=35?" alert":""),s.value+(s.unit?" "+s.unit:""))); r.append(l);
+    });
+    box.append(r);
+  });
+  const ul=document.getElementById("logs"); ul.replaceChildren();
+  if(!logs.length){ ul.append(el("li","","No activity yet. Click a device to switch it.")); }
+  logs.slice(0,12).forEach(l=>{ const li=el("li"); li.append(el("time","",l.time),document.createTextNode(l.message)); ul.append(li); });
+}
+
+async function refresh(){ render(await getState()); }
+document.getElementById("alloff").addEventListener("click",async()=>{ if(!lastState) return; for(const d of lastState.devices.filter(x=>x.status==="ON")) await toggle(d.id); });
+Object.keys(THEMES).forEach(k=>{ const b=document.createElement("button"); b.className="sw"; b.dataset.t=k; b.title=THEMES[k].label; b.setAttribute("aria-label",THEMES[k].label+" theme"); b.style.background="linear-gradient(135deg,"+THEMES[k].css.amber+","+THEMES[k].css.cyan+")"; b.addEventListener("click",()=>applyTheme(k)); document.getElementById("themes").append(b); });
+applyTheme("mint");
+resize(); refresh(); setInterval(refresh,REFRESH_MS); requestAnimationFrame(animate);
+</script>
+</body>
+</html>
